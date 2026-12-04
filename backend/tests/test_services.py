@@ -438,8 +438,9 @@ class TestSeedData:
     def test_seed_data_has_all_modules(self, isolated_store):
         from app.store import store
         names = store.module_names()
-        assert len(names) == 18
+        assert len(names) == 19
         assert "inquiry" in names
+        assert "case_credential" in names
 
     def test_seed_data_has_content(self, isolated_store):
         from app.store import store

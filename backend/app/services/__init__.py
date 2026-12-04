@@ -8,6 +8,7 @@ from app.services.human_review import HumanReviewService
 from app.services.category import CategoryService
 from app.services.keyword_lib import KeywordLibService
 from app.services.similar_case import SimilarCaseService
+from app.services.case_credential import CaseCredentialService
 from app.services.feedback import FeedbackService
 from app.services.routing import RoutingService
 from app.services.model_stats import ModelStatsService
@@ -28,6 +29,7 @@ SERVICES: dict[str, BaseModuleService] = {
     "category": CategoryService(),
     "keyword_lib": KeywordLibService(),
     "similar_case": SimilarCaseService(),
+    "case_credential": CaseCredentialService(),
     "feedback": FeedbackService(),
     "routing": RoutingService(),
     "model_stats": ModelStatsService(),

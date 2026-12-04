@@ -170,11 +170,18 @@ class InquiryWithPredict(BaseModel):
     咨询内容: str
     咨询渠道: str
     负责人: str = "系统"
+    选中案例: dict | None = None
+    幂等令牌: str = ""
 
 
 @router_feature.post("/inquiry-with-predict")
 def inquiry_with_predict(item: InquiryWithPredict):
-    """一站式登记咨询并自动触发意图预测。"""
+    """一站式登记咨询并自动触发意图预测。
+
+    可携带客服从匹配案例选中的确切参考记录（选中案例）与幂等令牌：
+    选中记录会固化为案例取用凭据并作为本次预测的固定输入；同一令牌重提
+    （如页面中断后重试）直接返回已登记咨询，不重复登记或发起复核。
+    """
     from app.services.inquiry import InquiryService
     svc = InquiryService()
     values = {
@@ -187,7 +194,11 @@ def inquiry_with_predict(item: InquiryWithPredict):
         "生效版本": "v1.0",
         "备注说明": "",
     }
-    entry, missing = svc.create_entry(values)
+    entry, missing, credential, notice = svc.create_entry_with_case(
+        values,
+        selected_case=item.选中案例,
+        request_token=item.幂等令牌,
+    )
     if missing:
         raise HTTPException(422, f"缺少字段: {', '.join(missing)}")
 
@@ -197,6 +208,8 @@ def inquiry_with_predict(item: InquiryWithPredict):
     return {
         "inquiry": entry,
         "prediction": predictions[-1] if predictions else None,
+        "credential": credential,
+        "message": notice,
     }
 
 

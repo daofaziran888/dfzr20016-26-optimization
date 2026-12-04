@@ -7,12 +7,17 @@ import re
 from typing import Any
 
 from app.services.base import BaseModuleService
+from app.services.case_credential import (
+    SOURCE_CASE,
+    SOURCE_LABEL,
+    SOURCE_REVIEW,
+)
 from app.store import store
 
 
 def _tokenize(text: str) -> Counter:
     """中文按 bigram 切词，英文按单词切词。"""
-    chunks = re.findall(r"[\u3400-\u9fff]+|[a-z0-9]+", text.lower())
+    chunks = re.findall(r"[㐀-鿿]+|[a-z0-9]+", text.lower())
     tokens: Counter = Counter()
     for chunk in chunks:
         if chunk.isascii() or len(chunk) == 1:
@@ -53,19 +58,121 @@ class IntentPredictService(BaseModuleService):
     ENTITY = "预测结果"
     OPERATION_TERM = "确认预测"
     ACTION_HOLD = None
-    LIST_FIELDS = ["原始咨询", "预测分类", "置信度分数", "预测时间", "登记编号", "负责人", "生效版本", "备注说明"]
+    LIST_FIELDS = ["原始咨询", "预测分类", "置信度分数", "预测时间", "登记编号", "负责人", "生效版本", "备注说明", "参考来源"]
     REQUIRED_FIELDS = ["原始咨询", "预测分类", "置信度分数"]
     STATUS_ORDER = ["草稿", "待确认", "已确认", "已撤回"]
     ACTION_RULES = {"确认预测": "已确认", "提交确认": "待确认", "撤回记录": "已撤回"}
     NEGATIVE_ACTIONS = ["撤回记录"]
 
-    def predict_intent(self, text: str) -> dict[str, Any]:
+    def run_action(self, entry_id: int, action: str) -> tuple[dict[str, Any] | None, str]:
+        """确认预测时封存关联凭据：已办完的结论不再随案例去向变化。"""
+        with store.edit(self.MODULE):
+            entry, msg = self._run_action(entry_id, action)
+        if entry and action == "确认预测":
+            from app.services.case_credential import CaseCredentialService
+            CaseCredentialService().mark_confirmed_for_inquiry(entry.get("关联咨询", ""))
+        return entry, msg
+
+    def _build_examples(
+        self, pinned: list[dict[str, Any]] | None
+    ) -> tuple[list[tuple[str, str]], dict[tuple[str, str], list[dict[str, str]]]]:
+        """构建训练语料并登记每个样本的来源来历。
+
+        来源分两条互不相干的链路：
+        - 案例材料（相似案例/咨询记录）：撤回后不进入新预测，取用凭据可固定；
+        - 独立训练标注（标注工具/复核回流）：只受自身状态影响，同文仍参与打分。
+        同一 (分类, 文本) 去重保留全部来源，避免刷新前后回执对不上。
+        """
+        examples: list[tuple[str, str]] = []
+        provenance: dict[tuple[str, str], list[dict[str, str]]] = {}
+
+        def add(label: str, text: str, source: str, ref_no: str) -> None:
+            label, text = (label or "").strip(), (text or "").strip()
+            if not label or not text:
+                return
+            key = (label, text)
+            origin = {"source_type": source, "来源登记编号": ref_no}
+            if key not in provenance:
+                examples.append(key)
+                provenance[key] = [origin]
+            elif origin not in provenance[key]:
+                provenance[key].append(origin)
+
+        # 1. 已确认意图类别与关键词库
+        categories = [
+            row for row in store.rows("category")
+            if row.get("status") == "已确认" and row.get("启用状态") == "已启用"
+        ]
+        cat_keywords: dict[str, list[str]] = {}
+        for cat in categories:
+            cat_name = cat.get("类别名称", "")
+            cat_keywords.setdefault(cat_name, [])
+            kw_set_raw = cat.get("关键词集", "")
+            if kw_set_raw:
+                cat_keywords[cat_name].extend(
+                    [kw.strip() for kw in kw_set_raw.split(",") if kw.strip()]
+                )
+        for kw in store.rows("keyword_lib"):
+            if kw.get("status") == "已确认":
+                cat_name = kw.get("所属类别", "")
+                if cat_name in cat_keywords:
+                    cat_keywords[cat_name].append(kw.get("关键词", ""))
+        for cat_name, kw_list in cat_keywords.items():
+            for kw_text in kw_list:
+                add(cat_name, kw_text, "关键词库", cat_name)
+
+        # 2. 独立人工标注：来自标注工具，与案例材料不同来源，撤回案例不影响它。
+        for row in store.rows("label_tool"):
+            if row.get("status") == "已确认":
+                add(
+                    row.get("标注类别", ""),
+                    row.get("原始文本", ""),
+                    SOURCE_LABEL,
+                    row.get("登记编号", ""),
+                )
+
+        # 3. 复核回流样本
+        for row in store.rows("human_review"):
+            if row.get("status") == "已确认":
+                corrected = row.get("人工判定", "")
+                original_pred = row.get("原预测分类", "")
+                reason = row.get("修正原因", "")
+                if corrected and original_pred != corrected:
+                    add(corrected, reason, SOURCE_REVIEW, row.get("登记编号", ""))
+
+        # 4. 当前仍有效的相似案例（已撤回的不进入新预测）
+        from app.services.similar_case import SimilarCaseService
+        for label, text in SimilarCaseService().active_case_samples():
+            ref_no = next(
+                (c.get("登记编号", "") for c in store.rows("similar_case")
+                 if c.get("status") == "已确认" and c.get("参考咨询", "") == text
+                 and c.get("参考分类", "") == label),
+                "",
+            )
+            add(label, text, SOURCE_CASE, ref_no)
+
+        # 5. 凭据固定参考：取用瞬间冻结的分类与分值，案例撤回后仍可参与本次预测。
+        for cred in pinned or []:
+            snapshot = cred.get("snapshot", cred)
+            add(
+                snapshot.get("取用分类", ""),
+                snapshot.get("参考咨询", ""),
+                f"凭据固定-{snapshot.get('来源类型', SOURCE_CASE)}",
+                cred.get("凭据编号", snapshot.get("来源登记编号", "")),
+            )
+
+        return examples, provenance
+
+    def predict_intent(
+        self,
+        text: str,
+        pinned_credentials: list[dict[str, Any]] | None = None,
+    ) -> dict[str, Any]:
         """对咨询文本执行 TF-IDF 意图分类，返回预测分类、置信度分数、参考样本。"""
         text = text.strip()
         if len(text) < 2:
             return {"预测分类": None, "置信度分数": 0.0, "参考样本": None, "需人工复核": True}
 
-        # 收集所有已确认的意图类别及其关键词
         categories = [
             row for row in store.rows("category")
             if row.get("status") == "已确认" and row.get("启用状态") == "已启用"
@@ -73,52 +180,7 @@ class IntentPredictService(BaseModuleService):
         if not categories:
             return {"预测分类": None, "置信度分数": 0.0, "参考样本": None, "需人工复核": True}
 
-        # 收集已确认关键词库
-        keywords = [
-            row for row in store.rows("keyword_lib")
-            if row.get("status") == "已确认"
-        ]
-
-        # 构建类别→关键词映射
-        cat_keywords: dict[str, list[str]] = {}
-        for cat in categories:
-            cat_name = cat.get("类别名称", "")
-            if cat_name not in cat_keywords:
-                cat_keywords[cat_name] = []
-            kw_set_raw = cat.get("关键词集", "")
-            if kw_set_raw:
-                cat_keywords[cat_name].extend(
-                    [kw.strip() for kw in kw_set_raw.split(",") if kw.strip()]
-                )
-        for kw in keywords:
-            cat_name = kw.get("所属类别", "")
-            if cat_name in cat_keywords:
-                cat_keywords[cat_name].append(kw.get("关键词", ""))
-
-        # 构建训练样本：每个类别的关键词作为文档
-        examples: list[tuple[str, str]] = []
-        for cat_name, kw_list in cat_keywords.items():
-            for kw_text in kw_list:
-                if kw_text:
-                    examples.append((cat_name, kw_text))
-
-        # 添加已确认的标注数据作为训练样本
-        for row in store.rows("label_tool"):
-            if row.get("status") == "已确认":
-                label = row.get("标注类别")
-                raw_text = row.get("原始文本")
-                if label and raw_text:
-                    examples.append((label, raw_text))
-
-        # 添加 human_review 已确认的修正记录（反馈回流）
-        for row in store.rows("human_review"):
-            if row.get("status") == "已确认":
-                corrected = row.get("人工判定")
-                original_pred = row.get("原预测分类")
-                reason = row.get("修正原因", "")
-                if corrected and original_pred != corrected:
-                    examples.append((corrected, reason))
-
+        examples, provenance = self._build_examples(pinned_credentials)
         if not examples:
             return {"预测分类": None, "置信度分数": 0.0, "参考样本": None, "需人工复核": True}
 
@@ -151,6 +213,12 @@ class IntentPredictService(BaseModuleService):
         margin = _get_threshold("confidence_margin", 0.05)
         certain = best_score >= min_conf and best_score - runner_up_score >= margin
 
+        # 实际采用来源：胜出样本的全部来历（案例材料与独立标注在此可并存、可区分）。
+        adopted_sources = provenance.get((best_label, best_sample), [])
+        source_summary = "、".join(
+            f"{item['source_type']}:{item['来源登记编号']}" for item in adopted_sources
+        )
+
         return {
             "预测分类": best_label if certain else f"{best_label}(低置信度)",
             "置信度分数": round(best_score, 4),
@@ -158,6 +226,8 @@ class IntentPredictService(BaseModuleService):
             "需人工复核": not certain,
             "备选分类": ranked[1] if len(ranked) > 1 else None,
             "备选分数": round(runner_up_score, 4) if len(ranked) > 1 else 0.0,
+            "参考来源": source_summary,
+            "参考来源明细": adopted_sources,
         }
 
     def compute_model_stats(self) -> dict[str, Any]:

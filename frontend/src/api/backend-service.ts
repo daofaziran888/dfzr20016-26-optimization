@@ -68,3 +68,79 @@ export async function loadOverview(): Promise<OverviewResult> {
   if (!response.ok) throw new Error('运营概览读取失败')
   return await response.json()
 }
+
+// ---- 案例取用凭据与证据溯源 ----
+
+export type CaseSelection = {
+  source_type: string
+  source_id: number
+  相似度分值?: string
+}
+
+/** 按咨询文本匹配候选案例（撤回案例不参与，排序在刷新前后保持稳定）。 */
+export async function matchSimilarCases(text: string, topK = 5) {
+  const response = await request('/api/feature/similar-cases/match', {
+    method: 'POST',
+    body: JSON.stringify({ text, top_k: topK }),
+  })
+  if (!response.ok) throw new Error('相似案例匹配失败')
+  return await response.json()
+}
+
+/** 选中确切参考记录并登记案例取用凭据，冻结当时分类与匹配分数。 */
+export async function issueCaseCredential(
+  selection: CaseSelection,
+  options: { 负责人?: string; 幂等令牌?: string; 关联咨询?: string } = {},
+) {
+  const response = await request('/api/feature/case-credentials', {
+    method: 'POST',
+    body: JSON.stringify({
+      ...selection,
+      负责人: options.负责人 ?? '',
+      幂等令牌: options.幂等令牌 ?? '',
+      关联咨询: options.关联咨询 ?? '',
+    }),
+  })
+  const payload = await response.json()
+  if (!response.ok) throw new Error(payload.detail ?? '案例取用凭据登记失败')
+  return payload
+}
+
+/** 凭据入口：打开低置信复核，查出最初选择与实际采用来源。 */
+export async function fetchReviewBundleByCredential(credentialId: number) {
+  const response = await request(`/api/feature/reviews/by-credential/${credentialId}`)
+  if (!response.ok) throw new Error('复核证据查询失败')
+  return await response.json()
+}
+
+/** 复核入口：经复核记录反查同一套证据来历。 */
+export async function fetchReviewEvidence(reviewId: number) {
+  const response = await request(`/api/feature/reviews/${reviewId}/evidence`)
+  if (!response.ok) throw new Error('复核证据查询失败')
+  return await response.json()
+}
+
+/** 未完成判断的旧咨询重新核对候选，同时保留原证据来历。 */
+export async function fetchRecheckCandidates(inquiryId: number) {
+  const response = await request(`/api/feature/inquiries/${inquiryId}/recheck-candidates`)
+  if (!response.ok) throw new Error('重新核对候选失败')
+  return await response.json()
+}
+
+/** 一站式登记咨询并自动预测，可携带选中案例与幂等令牌。 */
+export async function registerInquiryWithPredict(
+  values: Record<string, string>,
+  options: { selectedCase?: CaseSelection; requestToken?: string } = {},
+) {
+  const response = await request('/api/feature/inquiry-with-predict', {
+    method: 'POST',
+    body: JSON.stringify({
+      ...values,
+      选中案例: options.selectedCase ?? null,
+      幂等令牌: options.requestToken ?? '',
+    }),
+  })
+  const payload = await response.json()
+  if (!response.ok) throw new Error(payload.detail ?? '咨询登记失败')
+  return payload
+}

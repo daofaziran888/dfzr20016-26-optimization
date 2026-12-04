@@ -22,23 +22,33 @@ class HumanReviewService(BaseModuleService):
     def run_action(self, entry_id: int, action: str) -> tuple[dict[str, Any] | None, str]:
         """重写 run_action，将本模块修改与跨模块反馈分开。"""
         with store.edit(self.MODULE):
-            entry, msg = self._run_action_core(entry_id, action)
-        if entry and action == "提交复核" and entry.get("人工判定") != entry.get("原预测分类"):
-            self._feedback_to_label_training(entry)
+            entry, msg, already_confirmed = self._run_action_core(entry_id, action)
+        if entry and action == "提交复核" and not already_confirmed:
+            if entry.get("人工判定") != entry.get("原预测分类"):
+                self._feedback_to_label_training(entry)
+            # 复核办完即封存凭据，已办完咨询的结论不再随案例去向重写。
+            from app.services.case_credential import CaseCredentialService
+            CaseCredentialService().mark_confirmed_for_inquiry(entry.get("关联咨询", ""))
         return entry, msg
 
     def _run_action(self, entry_id: int, action: str) -> tuple[dict[str, Any] | None, str]:
-        return self._run_action_core(entry_id, action)
+        entry, msg, _ = self._run_action_core(entry_id, action)
+        return entry, msg
 
-    def _run_action_core(self, entry_id: int, action: str) -> tuple[dict[str, Any] | None, str]:
+    def _run_action_core(
+        self, entry_id: int, action: str
+    ) -> tuple[dict[str, Any] | None, str, bool]:
         entry = store.find(self.MODULE, entry_id)
         if entry is None:
-            return None, f"{self.ENTITY} {entry_id} 不存在"
+            return None, f"{self.ENTITY} {entry_id} 不存在", False
         target = self.ACTION_RULES.get(action)
         if target is None:
-            return None, f"动作「{action}」不在可执行范围内"
+            return None, f"动作「{action}」不在可执行范围内", False
 
         if action == "提交复核":
+            # 一次确认因页面中断重提时沿用已登记结果，不重复发起复核与回流。
+            if entry.get("status") == "已确认":
+                return entry, "复核已确认，沿用原登记结果，未重复发起复核", True
             if entry.get("人工判定") != entry.get("原预测分类"):
                 entry["abnormal"] = True
             else:
@@ -46,12 +56,12 @@ class HumanReviewService(BaseModuleService):
             entry["复核人"] = entry.get("复核人") or entry.get("负责人", "系统")
             entry["status"] = "已确认"
             entry["pending"] = False
-            return entry, f"{self.ENTITY}已{action}"
+            return entry, f"{self.ENTITY}已{action}", False
 
         entry["status"] = target
         entry["pending"] = target not in ("已确认", self.STATUS_ORDER[-1])
         entry["abnormal"] = action in self.NEGATIVE_ACTIONS
-        return entry, f"{self.ENTITY}已{action}"
+        return entry, f"{self.ENTITY}已{action}", False
 
     def _feedback_to_label_training(self, review: dict[str, Any]) -> None:
         """复核修正结果回流到标注工具（在 edit 上下文外）。"""
@@ -68,7 +78,7 @@ class HumanReviewService(BaseModuleService):
                 "登记编号": f"LABE-{label_id:04d}",
                 "负责人": review.get("负责人", ""),
                 "生效版本": review.get("生效版本", "v1.0"),
-                "备注说明": f"来源：复核修正 HUMA-{review['id']:04d}",
+                "备注说明": f"来源：复核修正 {review.get('登记编号', '')}",
                 "status": "草稿",
                 "pending": True,
                 "abnormal": False,
